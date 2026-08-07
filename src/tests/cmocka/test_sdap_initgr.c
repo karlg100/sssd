@@ -27,12 +27,14 @@
 #include <sys/types.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <time.h>
 #include <pwd.h>
 
 #include "tests/cmocka/common_mock.h"
 #include "tests/cmocka/common_mock_sysdb_objects.h"
 #include "tests/cmocka/common_mock_sdap.h"
 #include "providers/ad/ad_common.h"
+#include "providers/ldap/sdap_async_ad.h"
 
 #include "providers/ad/ad_opts.c"
 #include "providers/ldap/sdap_async_initgroups.c"
@@ -79,6 +81,43 @@ const char *test_users[] = { TEST_USER_1,
 struct test_sdap_initgr_ctx {
     struct sss_test_ctx *tctx;
 };
+
+static bool count_sysdb_searches;
+static size_t num_sysdb_searches;
+
+int __real_sysdb_search_groups(TALLOC_CTX *mem_ctx,
+                               struct sss_domain_info *domain,
+                               const char *sub_filter,
+                               const char **attrs,
+                               size_t *msgs_count,
+                               struct ldb_message ***msgs);
+
+int __wrap_sysdb_search_groups(TALLOC_CTX *mem_ctx,
+                               struct sss_domain_info *domain,
+                               const char *sub_filter,
+                               const char **attrs,
+                               size_t *msgs_count,
+                               struct ldb_message ***msgs)
+{
+    if (count_sysdb_searches) {
+        num_sysdb_searches++;
+    }
+
+    return __real_sysdb_search_groups(mem_ctx, domain, sub_filter, attrs,
+                                      msgs_count, msgs);
+}
+
+static void start_counting_sysdb_searches(void)
+{
+    num_sysdb_searches = 0;
+    count_sysdb_searches = true;
+}
+
+static size_t stop_counting_sysdb_searches(void)
+{
+    count_sysdb_searches = false;
+    return num_sysdb_searches;
+}
 
 static struct passwd **get_users(TALLOC_CTX *ctx)
 {
@@ -239,6 +278,46 @@ static errno_t store_user(TALLOC_CTX *ctx,
     talloc_free(fqname);
 
     return ret;
+}
+
+static char *store_group_with_sid(TALLOC_CTX *mem_ctx,
+                                  struct sss_domain_info *domain,
+                                  const char *short_name,
+                                  const char *sid,
+                                  gid_t gid,
+                                  bool posix)
+{
+    TALLOC_CTX *tmp_ctx;
+    struct sysdb_attrs *attrs;
+    char *fqname;
+    char *group_dn = NULL;
+    errno_t ret;
+
+    tmp_ctx = talloc_new(NULL);
+    assert_non_null(tmp_ctx);
+
+    fqname = sss_create_internal_fqname(tmp_ctx, short_name, domain->name);
+    assert_non_null(fqname);
+
+    if (posix) {
+        attrs = sysdb_new_attrs(tmp_ctx);
+        assert_non_null(attrs);
+
+        ret = sysdb_attrs_add_string(attrs, SYSDB_SID_STR, sid);
+        assert_int_equal(ret, EOK);
+
+        ret = sysdb_store_group(domain, fqname, gid, attrs, 300, time(NULL));
+    } else {
+        ret = sysdb_add_incomplete_group(domain, fqname, 0, NULL, sid, NULL,
+                                         false, time(NULL));
+    }
+    assert_int_equal(ret, EOK);
+
+    group_dn = sysdb_group_strdn(mem_ctx, domain->name, fqname);
+    assert_non_null(group_dn);
+
+    talloc_free(tmp_ctx);
+    return group_dn;
 }
 
 /* ====================== Setup =============================== */
@@ -486,6 +565,169 @@ static void test_user_is_from_another_domain(void **state)
     talloc_zfree(users);
 }
 
+static void test_tokengroups_sysdb_batch_semantics(void **state)
+{
+    const char *root_domain_sid = "S-1-5-21-100-200-300";
+    const char *trusted_domain_sid = "S-1-5-21-400-500-600";
+    const char *root_cached_sid = "S-1-5-21-100-200-300-1001";
+    const char *root_missing_sid = "S-1-5-21-100-200-300-1002";
+    const char *trusted_cached_sid = "S-1-5-21-400-500-600-2001";
+    const char *trusted_missing_sid = "S-1-5-21-400-500-600-2002";
+    const char *well_known_sid = "S-1-5-32-544";
+    const char *unknown_sid = "S-1-5-21-900-900-900-9000";
+    struct test_sdap_initgr_ctx *test_ctx;
+    TALLOC_CTX *tmp_ctx;
+    struct sss_domain_info *root_domain;
+    struct sss_domain_info *trusted_domain;
+    char *old_provider;
+    char *old_root_domain_sid;
+    char *old_trusted_domain_sid;
+    char *root_group_dn;
+    char *trusted_group_dn;
+    char **sids;
+    char **missing = NULL;
+    char **valid = NULL;
+    char **post_valid = NULL;
+    size_t num_missing = 0;
+    size_t num_valid = 0;
+    size_t num_post_valid = 0;
+    size_t i;
+    errno_t ret;
+
+    test_ctx = talloc_get_type(*state, struct test_sdap_initgr_ctx);
+    assert_non_null(test_ctx);
+    tmp_ctx = talloc_new(test_ctx);
+    assert_non_null(tmp_ctx);
+
+    root_domain = test_ctx->tctx->dom;
+    trusted_domain = root_domain->next;
+    assert_non_null(trusted_domain);
+
+    old_provider = root_domain->provider;
+    old_root_domain_sid = root_domain->domain_id;
+    old_trusted_domain_sid = trusted_domain->domain_id;
+
+    root_domain->provider = discard_const("ad");
+    root_domain->domain_id = talloc_strdup(tmp_ctx, root_domain_sid);
+    trusted_domain->domain_id = talloc_strdup(tmp_ctx, trusted_domain_sid);
+    assert_non_null(root_domain->domain_id);
+    assert_non_null(trusted_domain->domain_id);
+
+    root_group_dn = store_group_with_sid(tmp_ctx, root_domain,
+                                         "cached_root_group",
+                                         root_cached_sid, 61001, true);
+    trusted_group_dn = store_group_with_sid(tmp_ctx, trusted_domain,
+                                            "cached_trusted_group",
+                                            trusted_cached_sid, 0, false);
+
+    sids = talloc_array(tmp_ctx, char *, 8);
+    assert_non_null(sids);
+    sids[0] = talloc_strdup(sids, root_cached_sid);
+    sids[1] = talloc_strdup(sids, trusted_cached_sid);
+    sids[2] = talloc_strdup(sids, root_missing_sid);
+    sids[3] = talloc_strdup(sids, root_cached_sid);
+    sids[4] = talloc_strdup(sids, trusted_missing_sid);
+    sids[5] = talloc_strdup(sids, root_missing_sid);
+    sids[6] = talloc_strdup(sids, well_known_sid);
+    sids[7] = talloc_strdup(sids, unknown_sid);
+    for (i = 0; i < 8; i++) {
+        assert_non_null(sids[i]);
+    }
+
+    start_counting_sysdb_searches();
+    ret = sdap_ad_tokengroups_get_posix_members(tmp_ctx, root_domain,
+                                                8, sids,
+                                                &num_missing, &missing,
+                                                &num_valid, &valid);
+    assert_int_equal(ret, EOK);
+    assert_int_equal(stop_counting_sysdb_searches(), 2);
+
+    assert_int_equal(num_valid, 3);
+    assert_string_equal(valid[0], root_group_dn);
+    assert_string_equal(valid[1], trusted_group_dn);
+    assert_string_equal(valid[2], root_group_dn);
+    assert_null(valid[3]);
+
+    assert_int_equal(num_missing, 3);
+    assert_string_equal(missing[0], root_missing_sid);
+    assert_string_equal(missing[1], trusted_missing_sid);
+    assert_string_equal(missing[2], root_missing_sid);
+    assert_null(missing[3]);
+
+    start_counting_sysdb_searches();
+    ret = sdap_ad_tokengroups_get_posix_members(tmp_ctx, root_domain,
+                                                num_missing, missing,
+                                                NULL, NULL,
+                                                &num_post_valid,
+                                                &post_valid);
+    assert_int_equal(ret, EOK);
+    assert_int_equal(stop_counting_sysdb_searches(), 2);
+    assert_int_equal(num_post_valid, 0);
+    assert_null(post_valid[0]);
+
+    root_domain->provider = old_provider;
+    root_domain->domain_id = old_root_domain_sid;
+    trusted_domain->domain_id = old_trusted_domain_sid;
+    talloc_free(tmp_ctx);
+}
+
+static void test_tokengroups_sysdb_batch_limit(void **state)
+{
+    const size_t num_sids = 300;
+    const char *special_sid =
+        "S-1-5-21-9-8-7-9999*)(objectCategory=*)";
+    struct test_sdap_initgr_ctx *test_ctx;
+    TALLOC_CTX *tmp_ctx;
+    struct sss_domain_info *domain;
+    char *special_group_dn;
+    char **sids;
+    char **missing = NULL;
+    char **valid = NULL;
+    size_t num_missing = 0;
+    size_t num_valid = 0;
+    size_t i;
+    errno_t ret;
+
+    test_ctx = talloc_get_type(*state, struct test_sdap_initgr_ctx);
+    assert_non_null(test_ctx);
+    tmp_ctx = talloc_new(test_ctx);
+    assert_non_null(tmp_ctx);
+    domain = test_ctx->tctx->dom;
+
+    special_group_dn = store_group_with_sid(tmp_ctx, domain,
+                                            "escaped_sid_group",
+                                            special_sid, 62001, true);
+
+    sids = talloc_array(tmp_ctx, char *, num_sids);
+    assert_non_null(sids);
+    for (i = 0; i < num_sids - 1; i++) {
+        sids[i] = talloc_asprintf(sids, "S-1-5-21-9-8-7-%zu", 1000 + i);
+        assert_non_null(sids[i]);
+    }
+    sids[num_sids - 1] = talloc_strdup(sids, special_sid);
+    assert_non_null(sids[num_sids - 1]);
+
+    start_counting_sysdb_searches();
+    ret = sdap_ad_tokengroups_get_posix_members(tmp_ctx, domain,
+                                                num_sids, sids,
+                                                &num_missing, &missing,
+                                                &num_valid, &valid);
+    assert_int_equal(ret, EOK);
+    assert_int_equal(stop_counting_sysdb_searches(), 2);
+
+    assert_int_equal(num_missing, num_sids - 1);
+    for (i = 0; i < num_missing; i++) {
+        assert_string_equal(missing[i], sids[i]);
+    }
+    assert_null(missing[num_missing]);
+
+    assert_int_equal(num_valid, 1);
+    assert_string_equal(valid[0], special_group_dn);
+    assert_null(valid[1]);
+
+    talloc_free(tmp_ctx);
+}
+
 int main(int argc, const char *argv[])
 {
     int rv;
@@ -506,6 +748,12 @@ int main(int argc, const char *argv[])
                                         test_sdap_initgr_teardown),
         cmocka_unit_test_setup_teardown(test_user_is_from_another_domain,
                                         test_sdap_initgr_setup_other_multi_domains,
+                                        test_sdap_initgr_teardown),
+        cmocka_unit_test_setup_teardown(test_tokengroups_sysdb_batch_semantics,
+                                        test_sdap_initgr_setup_multi_domains,
+                                        test_sdap_initgr_teardown),
+        cmocka_unit_test_setup_teardown(test_tokengroups_sysdb_batch_limit,
+                                        test_sdap_initgr_setup_one_domain,
                                         test_sdap_initgr_teardown),
     };
 

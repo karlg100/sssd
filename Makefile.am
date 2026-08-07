@@ -3497,11 +3497,15 @@ test_sdap_initgr_SOURCES = \
     src/tests/cmocka/common_mock_sdap.c \
     src/tests/cmocka/common_mock_sysdb_objects.c \
     src/tests/cmocka/test_sdap_initgr.c \
+    src/providers/ldap/sdap_async_initgroups_ad.c \
     $(NULL)
 test_sdap_initgr_CFLAGS = \
     $(AM_CFLAGS) \
     $(CMOCKA_CFLAGS) \
     $(NDR_NBT_CFLAGS) \
+    $(NULL)
+test_sdap_initgr_LDFLAGS = \
+    -Wl,-wrap,sysdb_search_groups \
     $(NULL)
 test_sdap_initgr_LDADD = \
     $(CMOCKA_LIBS) \
