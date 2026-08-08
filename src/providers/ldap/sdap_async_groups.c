@@ -1694,6 +1694,101 @@ static int sdap_process_group_recv(struct tevent_req *req)
 }
 
 
+errno_t sdap_get_groups_batch_order(
+                        TALLOC_CTX *mem_ctx,
+                        struct sdap_options *opts,
+                        const char * const *requested_sids,
+                        size_t num_requested_sids,
+                        struct sysdb_attrs **groups,
+                        size_t num_groups,
+                        struct sysdb_attrs ***_ordered_groups)
+{
+    TALLOC_CTX *tmp_ctx;
+    struct sysdb_attrs **ordered_groups;
+    char *sid = NULL;
+    size_t i;
+    size_t j;
+    errno_t ret;
+
+    if (_ordered_groups == NULL) {
+        return EINVAL;
+    }
+    *_ordered_groups = NULL;
+
+    if (opts == NULL || requested_sids == NULL || num_requested_sids == 0
+            || groups == NULL || num_groups == 0) {
+        return EINVAL;
+    }
+
+    ordered_groups = talloc_zero_array(mem_ctx, struct sysdb_attrs *,
+                                        num_requested_sids + 1);
+    if (ordered_groups == NULL) {
+        return ENOMEM;
+    }
+
+    tmp_ctx = talloc_new(ordered_groups);
+    if (tmp_ctx == NULL) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    /* sdap_add_incomplete_groups() mutates attrs while normalizing UUIDs.
+     * A repeated request therefore cannot safely reuse one LDAP result. */
+    for (i = 0; i < num_requested_sids; i++) {
+        if (requested_sids[i] == NULL) {
+            ret = EINVAL;
+            goto done;
+        }
+
+        for (j = 0; j < i; j++) {
+            if (strcasecmp(requested_sids[i], requested_sids[j]) == 0) {
+                ret = ENOENT;
+                goto done;
+            }
+        }
+    }
+
+    for (i = 0; i < num_groups; i++) {
+        talloc_zfree(sid);
+        ret = sdap_attrs_get_sid_str(
+                tmp_ctx, opts->idmap_ctx, groups[i],
+                opts->group_map[SDAP_AT_GROUP_OBJECTSID].sys_name, &sid);
+        if (ret != EOK) {
+            ret = ret == ENOMEM ? ENOMEM : ENOENT;
+            goto done;
+        }
+
+        for (j = 0; j < num_requested_sids; j++) {
+            if (strcasecmp(sid, requested_sids[j]) == 0) {
+                break;
+            }
+        }
+
+        if (j == num_requested_sids || ordered_groups[j] != NULL) {
+            ret = ENOENT;
+            goto done;
+        }
+
+        ordered_groups[j] = groups[i];
+    }
+
+    for (i = 0; i < num_requested_sids; i++) {
+        if (ordered_groups[i] == NULL) {
+            ret = ENOENT;
+            goto done;
+        }
+    }
+
+    talloc_free(tmp_ctx);
+    *_ordered_groups = ordered_groups;
+    return EOK;
+
+done:
+    talloc_free(ordered_groups);
+    return ret;
+}
+
+
 /* ==Search-Groups-with-filter============================================ */
 
 struct sdap_get_groups_state {
@@ -1709,6 +1804,11 @@ struct sdap_get_groups_state {
     int timeout;
     enum sdap_entry_lookup_type lookup_type;
     bool no_members;
+    const char **requested_sids;
+    size_t num_requested_sids;
+    bool validate_batch;
+    bool batch_fallback;
+    size_t batch_fallback_start;
 
     char *higher_usn;
     struct sysdb_attrs **groups;
@@ -1731,7 +1831,7 @@ static void sdap_get_groups_ldap_connect_done(struct tevent_req *subreq);
 static void sdap_get_groups_process(struct tevent_req *subreq);
 static void sdap_get_groups_done(struct tevent_req *subreq);
 
-struct tevent_req *sdap_get_groups_send(TALLOC_CTX *memctx,
+struct tevent_req *sdap_get_groups_send_ex(TALLOC_CTX *memctx,
                                        struct tevent_context *ev,
                                        struct sdap_domain *sdom,
                                        struct sdap_options *opts,
@@ -1740,7 +1840,9 @@ struct tevent_req *sdap_get_groups_send(TALLOC_CTX *memctx,
                                        const char *filter,
                                        int timeout,
                                        enum sdap_entry_lookup_type lookup_type,
-                                       bool no_members)
+                                       bool no_members,
+                                       const char * const *requested_sids,
+                                       size_t num_requested_sids)
 {
     errno_t ret;
     struct tevent_req *req;
@@ -1767,6 +1869,33 @@ struct tevent_req *sdap_get_groups_send(TALLOC_CTX *memctx,
     state->base_filter = filter;
     state->base_iter = 0;
     state->search_bases = sdom->group_search_bases;
+
+    if (requested_sids != NULL || num_requested_sids != 0) {
+        if (lookup_type != SDAP_LOOKUP_BATCH
+                || !no_members
+                || requested_sids == NULL || num_requested_sids == 0) {
+            ret = EINVAL;
+            goto done;
+        }
+
+        state->requested_sids = talloc_zero_array(state, const char *,
+                                                   num_requested_sids + 1);
+        if (state->requested_sids == NULL) {
+            ret = ENOMEM;
+            goto done;
+        }
+
+        for (size_t i = 0; i < num_requested_sids; i++) {
+            state->requested_sids[i] = talloc_strdup(state->requested_sids,
+                                                      requested_sids[i]);
+            if (state->requested_sids[i] == NULL) {
+                ret = ENOMEM;
+                goto done;
+            }
+        }
+        state->num_requested_sids = num_requested_sids;
+        state->validate_batch = true;
+    }
 
     if (!state->search_bases) {
         DEBUG(SSSDBG_CRIT_FAILURE,
@@ -1808,6 +1937,22 @@ done:
     }
 
     return req;
+}
+
+struct tevent_req *sdap_get_groups_send(TALLOC_CTX *memctx,
+                                       struct tevent_context *ev,
+                                       struct sdap_domain *sdom,
+                                       struct sdap_options *opts,
+                                       struct sdap_handle *sh,
+                                       const char **attrs,
+                                       const char *filter,
+                                       int timeout,
+                                       enum sdap_entry_lookup_type lookup_type,
+                                       bool no_members)
+{
+    return sdap_get_groups_send_ex(memctx, ev, sdom, opts, sh, attrs,
+                                   filter, timeout, lookup_type, no_members,
+                                   NULL, 0);
 }
 
 static void sdap_get_groups_ldap_connect_done(struct tevent_req *subreq)
@@ -1864,6 +2009,9 @@ static errno_t sdap_get_groups_next_base(struct tevent_req *req)
     /* Only requests that can return multiple entries should require
      * the paging control
      */
+    case SDAP_LOOKUP_BATCH:
+        need_paging = true;
+        break;
     case SDAP_LOOKUP_WILDCARD:
         sizelimit = dp_opt_get_int(state->opts->basic, SDAP_WILDCARD_LIMIT);
         need_paging = true;
@@ -1891,9 +2039,18 @@ static errno_t sdap_get_groups_next_base(struct tevent_req *req)
 }
 
 static void sdap_nested_done(struct tevent_req *req);
-static void sdap_search_group_copy_batch(struct sdap_get_groups_state *state,
-                                         struct sysdb_attrs **groups,
-                                         size_t count);
+static size_t sdap_search_group_copy_batch(struct sdap_get_groups_state *state,
+                                           struct sysdb_attrs **groups,
+                                           size_t count);
+
+static bool sdap_get_groups_batch_search_fallback(errno_t ret)
+{
+    /* groups_get_done() exhausts the batch id-op retry budget first. Serial
+     * replay then stops at the first persistent single-SID failure, so a
+     * transport outage adds at most one retry budget rather than one per SID. */
+    return ret != EOK && ret != ENOMEM && ret != ECANCELED
+            && ret != EAGAIN && ret != ERR_OFFLINE;
+}
 
 static void sdap_get_groups_process(struct tevent_req *subreq)
 {
@@ -1904,22 +2061,37 @@ static void sdap_get_groups_process(struct tevent_req *subreq)
     int ret;
     int i;
     bool next_base = false;
+    bool incomplete = false;
     size_t count;
     struct sysdb_attrs **groups;
 
 
-    ret = sdap_get_and_parse_generic_recv(subreq, state,
-                                          &count, &groups);
+    ret = sdap_get_and_parse_generic_recv_ex(subreq, state,
+                                             &count, &groups,
+                                             &incomplete);
     talloc_zfree(subreq);
     if (ret) {
+        if (state->validate_batch
+                && sdap_get_groups_batch_search_fallback(ret)) {
+            state->batch_fallback = true;
+        }
         tevent_req_error(req, ret);
+        return;
+    }
+
+    if (state->validate_batch && incomplete) {
+        /* Later search bases could otherwise make an incomplete base look
+         * complete while selecting a different object than serial lookups. */
+        state->batch_fallback = true;
+        tevent_req_error(req, ENOENT);
         return;
     }
 
     DEBUG(SSSDBG_TRACE_FUNC,
           "Search for groups, returned %zu results.\n", count);
 
-    if (state->lookup_type == SDAP_LOOKUP_WILDCARD || \
+    if (state->lookup_type == SDAP_LOOKUP_BATCH || \
+            state->lookup_type == SDAP_LOOKUP_WILDCARD || \
             state->lookup_type == SDAP_LOOKUP_ENUMERATE || \
         count == 0) {
         /* No users found in this search or looking up multiple entries */
@@ -1938,7 +2110,16 @@ static void sdap_get_groups_process(struct tevent_req *subreq)
             return;
         }
 
-        sdap_search_group_copy_batch(state, groups, count);
+        i = sdap_search_group_copy_batch(state, groups, count);
+        if (state->validate_batch && i != count) {
+            /* A single lookup stops at the first base that returns a raw
+             * result, even if domain filtering later rejects that result.
+             * Replaying singles is the only safe way to preserve that
+             * first-base behaviour. */
+            state->batch_fallback = true;
+            tevent_req_error(req, ENOENT);
+            return;
+        }
     }
 
     if (next_base) {
@@ -1957,13 +2138,60 @@ static void sdap_get_groups_process(struct tevent_req *subreq)
      * Return ENOENT if no groups were found
      */
     if (state->count == 0) {
+        if (state->validate_batch) {
+            state->batch_fallback = true;
+        }
         tevent_req_error(req, ENOENT);
         return;
     }
 
     if (state->no_members) {
-        ret = sdap_add_incomplete_groups(state->sysdb, state->dom, state->opts,
-                                         state->groups, state->count);
+        if (state->validate_batch) {
+            struct sysdb_attrs **ordered_groups = NULL;
+
+            ret = sdap_get_groups_batch_order(
+                                            state, state->opts,
+                                            state->requested_sids,
+                                            state->num_requested_sids,
+                                            state->groups, state->count,
+                                            &ordered_groups);
+            if (ret == ENOENT) {
+                state->batch_fallback = true;
+                tevent_req_error(req, ret);
+                return;
+            } else if (ret != EOK) {
+                tevent_req_error(req, ret);
+                return;
+            }
+
+            state->groups = ordered_groups;
+            state->count = state->num_requested_sids;
+
+            /* Match the original single-SID path's transaction and
+             * collision order. Validation above guarantees each attrs
+             * object is used exactly once. */
+            for (i = 0; i < state->count; i++) {
+                ret = sdap_add_incomplete_groups(state->sysdb, state->dom,
+                                                 state->opts,
+                                                 &state->groups[i], 1);
+                if (ret == ENOENT) {
+                    /* A single lookup may resolve this SID through an MPG
+                     * user fallback. Earlier groups were already saved in
+                     * serial order, so replay this SID and the remaining
+                     * suffix. */
+                    state->batch_fallback = true;
+                    state->batch_fallback_start = i;
+                    tevent_req_error(req, ret);
+                    return;
+                } else if (ret != EOK) {
+                    break;
+                }
+            }
+        } else {
+            ret = sdap_add_incomplete_groups(state->sysdb, state->dom,
+                                             state->opts,
+                                             state->groups, state->count);
+        }
         if (ret == EOK) {
             DEBUG(SSSDBG_TRACE_LIBS,
                   "Writing only group data without members was successful.\n");
@@ -2040,15 +2268,16 @@ static void sdap_get_groups_process(struct tevent_req *subreq)
     }
 }
 
-static void sdap_search_group_copy_batch(struct sdap_get_groups_state *state,
-                                         struct sysdb_attrs **groups,
-                                         size_t count)
+static size_t sdap_search_group_copy_batch(struct sdap_get_groups_state *state,
+                                           struct sysdb_attrs **groups,
+                                           size_t count)
 {
     size_t copied;
     bool filter;
 
-    /* Always copy all objects for wildcard lookups. */
-    filter = state->lookup_type == SDAP_LOOKUP_SINGLE ? true : false;
+    /* Exact lookups keep only objects from the requested domain. */
+    filter = state->lookup_type == SDAP_LOOKUP_SINGLE
+                || state->lookup_type == SDAP_LOOKUP_BATCH;
 
     copied = sdap_steal_objects_in_dom(state->opts,
                                        state->groups,
@@ -2058,6 +2287,8 @@ static void sdap_search_group_copy_batch(struct sdap_get_groups_state *state,
 
     state->count += copied;
     state->groups[state->count] = NULL;
+
+    return copied;
 }
 
 static void sdap_get_groups_done(struct tevent_req *subreq)
@@ -2124,11 +2355,20 @@ static errno_t sdap_nested_group_populate_users(TALLOC_CTX *mem_ctx,
                                                 hash_table_t **_ghosts);
 
 
-int sdap_get_groups_recv(struct tevent_req *req,
-                         TALLOC_CTX *mem_ctx, char **usn_value)
+int sdap_get_groups_recv_ex(struct tevent_req *req,
+                            TALLOC_CTX *mem_ctx, char **usn_value,
+                            bool *batch_fallback,
+                            size_t *batch_fallback_start)
 {
     struct sdap_get_groups_state *state = tevent_req_data(req,
                                             struct sdap_get_groups_state);
+
+    if (batch_fallback != NULL) {
+        *batch_fallback = state->batch_fallback;
+    }
+    if (batch_fallback_start != NULL) {
+        *batch_fallback_start = state->batch_fallback_start;
+    }
 
     TEVENT_REQ_RETURN_ON_ERROR(req);
 
@@ -2137,6 +2377,12 @@ int sdap_get_groups_recv(struct tevent_req *req,
     }
 
     return EOK;
+}
+
+int sdap_get_groups_recv(struct tevent_req *req,
+                         TALLOC_CTX *mem_ctx, char **usn_value)
+{
+    return sdap_get_groups_recv_ex(req, mem_ctx, usn_value, NULL, NULL);
 }
 
 static void sdap_nested_ext_done(struct tevent_req *subreq);

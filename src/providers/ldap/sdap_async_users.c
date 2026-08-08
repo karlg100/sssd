@@ -874,6 +874,9 @@ static errno_t sdap_search_user_next_base(struct tevent_req *req)
     /* Only requests that can return multiple entries should require
      * the paging control
      */
+    case SDAP_LOOKUP_BATCH:
+        need_paging = true;
+        break;
     case SDAP_LOOKUP_WILDCARD:
         sizelimit = dp_opt_get_int(state->opts->basic, SDAP_WILDCARD_LIMIT);
         need_paging = true;
@@ -921,7 +924,8 @@ static void sdap_search_user_process(struct tevent_req *subreq)
     DEBUG(SSSDBG_TRACE_FUNC,
           "Search for users, returned %zu results.\n", count);
 
-    if (state->lookup_type == SDAP_LOOKUP_WILDCARD || \
+    if (state->lookup_type == SDAP_LOOKUP_BATCH || \
+            state->lookup_type == SDAP_LOOKUP_WILDCARD || \
             state->lookup_type == SDAP_LOOKUP_ENUMERATE || \
         count == 0) {
         /* No users found in this search or looking up multiple entries */
@@ -975,8 +979,9 @@ static void sdap_search_user_copy_batch(struct sdap_search_user_state *state,
     size_t copied;
     bool filter;
 
-    /* Always copy all objects for wildcard lookups. */
-    filter = state->lookup_type == SDAP_LOOKUP_SINGLE ? true : false;
+    /* Exact lookups keep only objects from the requested domain. */
+    filter = state->lookup_type == SDAP_LOOKUP_SINGLE
+                || state->lookup_type == SDAP_LOOKUP_BATCH;
 
     copied = sdap_steal_objects_in_dom(state->opts,
                                        state->users,

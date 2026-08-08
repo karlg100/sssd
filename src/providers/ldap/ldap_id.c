@@ -659,6 +659,12 @@ struct groups_get_state {
     const char **attrs;
     bool use_id_mapping;
     bool non_posix;
+    enum sdap_entry_lookup_type lookup_type;
+    bool allow_mpg_user_fallback;
+    const char **requested_sids;
+    size_t num_requested_sids;
+    bool batch_fallback;
+    size_t batch_fallback_start;
 
     int dp_error;
     int sdap_ret;
@@ -671,6 +677,214 @@ static void groups_get_connect_done(struct tevent_req *subreq);
 static void groups_get_mpg_done(struct tevent_req *subreq);
 static void groups_get_search(struct tevent_req *req);
 static void groups_get_done(struct tevent_req *subreq);
+
+static errno_t groups_get_state_init(struct groups_get_state *state,
+                                     struct tevent_context *ev,
+                                     struct sdap_id_ctx *ctx,
+                                     struct sdap_domain *sdom,
+                                     struct sdap_id_conn_ctx *conn,
+                                     bool noexist_delete,
+                                     bool no_members)
+{
+    state->ev = ev;
+    state->ctx = ctx;
+    state->sdom = sdom;
+    state->conn = conn;
+    state->dp_error = DP_ERR_FATAL;
+    state->noexist_delete = noexist_delete;
+    state->no_members = no_members;
+    state->domain = sdom->dom;
+    state->sysdb = sdom->dom->sysdb;
+
+    state->op = sdap_id_op_create(state, state->conn->conn_cache);
+    if (state->op == NULL) {
+        DEBUG(SSSDBG_OP_FAILURE, "sdap_id_op_create failed\n");
+        return ENOMEM;
+    }
+
+    state->use_id_mapping = sdap_idmap_domain_has_algorithmic_mapping(
+                                                          ctx->opts->idmap_ctx,
+                                                          sdom->dom->name,
+                                                          sdom->dom->domain_id);
+
+    return EOK;
+}
+
+static errno_t groups_get_set_attrs(struct groups_get_state *state)
+{
+    const char *member_filter[] = {
+        state->ctx->opts->group_map[SDAP_AT_GROUP_MEMBER].name,
+        NULL
+    };
+
+    return build_attrs_from_map(state, state->ctx->opts->group_map,
+                                SDAP_OPTS_GROUP,
+                                (state->domain->ignore_group_members
+                                    || state->no_members) ?
+                                    member_filter : NULL,
+                                &state->attrs, NULL);
+}
+
+errno_t groups_get_by_sids_build_filter(TALLOC_CTX *mem_ctx,
+                                        struct sdap_attr_map *group_map,
+                                        const char * const *sids,
+                                        size_t num_sids,
+                                        char **_filter)
+{
+    TALLOC_CTX *tmp_ctx;
+    const char *sid_attr;
+    const char *name_attr;
+    char *sid_filter = NULL;
+    char *clean_sid = NULL;
+    char *oc_list = NULL;
+    char *filter = NULL;
+    size_t i;
+    errno_t ret;
+
+    if (_filter == NULL) {
+        return EINVAL;
+    }
+    *_filter = NULL;
+
+    if (group_map == NULL || sids == NULL || num_sids == 0) {
+        return EINVAL;
+    }
+
+    if (num_sids > SDAP_GROUP_SIDS_PER_BATCH) {
+        return E2BIG;
+    }
+
+    sid_attr = group_map[SDAP_AT_GROUP_OBJECTSID].name;
+    name_attr = group_map[SDAP_AT_GROUP_NAME].name;
+    if (sid_attr == NULL || name_attr == NULL
+            || group_map[SDAP_OC_GROUP].name == NULL) {
+        return EINVAL;
+    }
+
+    tmp_ctx = talloc_new(NULL);
+    if (tmp_ctx == NULL) {
+        return ENOMEM;
+    }
+
+    sid_filter = talloc_strdup(tmp_ctx, "(|");
+    if (sid_filter == NULL) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    for (i = 0; i < num_sids; i++) {
+        if (sids[i] == NULL) {
+            ret = EINVAL;
+            goto done;
+        }
+
+        ret = sss_filter_sanitize(tmp_ctx, sids[i], &clean_sid);
+        if (ret != EOK) {
+            goto done;
+        }
+
+        sid_filter = talloc_asprintf_append_buffer(sid_filter,
+                                                   "(%s=%s)",
+                                                   sid_attr, clean_sid);
+        talloc_zfree(clean_sid);
+        if (sid_filter == NULL) {
+            ret = ENOMEM;
+            goto done;
+        }
+    }
+
+    sid_filter = talloc_asprintf_append_buffer(sid_filter, ")");
+    if (sid_filter == NULL) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    oc_list = sdap_make_oc_list(tmp_ctx, group_map);
+    if (oc_list == NULL) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    filter = talloc_asprintf(mem_ctx, "(&%s(%s)(%s=*))",
+                             sid_filter, oc_list, name_attr);
+    if (filter == NULL) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    *_filter = filter;
+    ret = EOK;
+
+done:
+    talloc_free(tmp_ctx);
+    return ret;
+}
+
+struct tevent_req *groups_get_by_sids_send(TALLOC_CTX *memctx,
+                                           struct tevent_context *ev,
+                                           struct sdap_id_ctx *ctx,
+                                           struct sdap_domain *sdom,
+                                           struct sdap_id_conn_ctx *conn,
+                                           const char * const *sids,
+                                           size_t num_sids)
+{
+    struct tevent_req *req;
+    struct groups_get_state *state;
+    errno_t ret;
+
+    req = tevent_req_create(memctx, &state, struct groups_get_state);
+    if (req == NULL) {
+        return NULL;
+    }
+
+    ret = groups_get_state_init(state, ev, ctx, sdom, conn, false, true);
+    if (ret != EOK) {
+        goto done;
+    }
+
+    state->filter_type = BE_FILTER_SECID;
+    state->lookup_type = SDAP_LOOKUP_BATCH;
+    state->allow_mpg_user_fallback = false;
+
+    ret = groups_get_by_sids_build_filter(state, ctx->opts->group_map,
+                                          sids, num_sids, &state->filter);
+    if (ret != EOK) {
+        goto done;
+    }
+
+    state->requested_sids = talloc_zero_array(state, const char *,
+                                               num_sids + 1);
+    if (state->requested_sids == NULL) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    for (size_t i = 0; i < num_sids; i++) {
+        state->requested_sids[i] = talloc_strdup(state->requested_sids,
+                                                  sids[i]);
+        if (state->requested_sids[i] == NULL) {
+            ret = ENOMEM;
+            goto done;
+        }
+    }
+    state->num_requested_sids = num_sids;
+
+    ret = groups_get_set_attrs(state);
+    if (ret != EOK) {
+        goto done;
+    }
+
+    ret = groups_get_retry(req);
+    if (ret != EOK) {
+        goto done;
+    }
+
+    return req;
+
+done:
+    tevent_req_error(req, ret);
+    return tevent_req_post(req, ev);
+}
 
 struct tevent_req *groups_get_send(TALLOC_CTX *memctx,
                                    struct tevent_context *ev,
@@ -693,40 +907,27 @@ struct tevent_req *groups_get_send(TALLOC_CTX *memctx,
     gid_t gid;
     enum idmap_error_code err;
     char *sid;
-    const char *member_filter[2];
     char *oc_list;
 
     req = tevent_req_create(memctx, &state, struct groups_get_state);
     if (!req) return NULL;
 
-    state->ev = ev;
-    state->ctx = ctx;
-    state->sdom = sdom;
-    state->conn = conn;
-    state->dp_error = DP_ERR_FATAL;
-    state->noexist_delete = noexist_delete;
-    state->no_members = no_members;
-
-    state->op = sdap_id_op_create(state, state->conn->conn_cache);
-    if (!state->op) {
-        DEBUG(SSSDBG_OP_FAILURE, "sdap_id_op_create failed\n");
-        ret = ENOMEM;
+    ret = groups_get_state_init(state, ev, ctx, sdom, conn,
+                                noexist_delete, no_members);
+    if (ret != EOK) {
         goto done;
     }
 
-    state->domain = sdom->dom;
-    state->sysdb = sdom->dom->sysdb;
     state->filter_value = filter_value;
     state->filter_type = filter_type;
+    state->lookup_type = filter_type == BE_FILTER_WILDCARD
+                            ? SDAP_LOOKUP_WILDCARD
+                            : SDAP_LOOKUP_SINGLE;
+    state->allow_mpg_user_fallback = true;
 
     if (state->domain->type == DOM_TYPE_APPLICATION || set_non_posix) {
         state->non_posix = true;
     }
-
-    state->use_id_mapping = sdap_idmap_domain_has_algorithmic_mapping(
-                                                          ctx->opts->idmap_ctx,
-                                                          sdom->dom->name,
-                                                          sdom->dom->domain_id);
 
     switch(filter_type) {
     case BE_FILTER_WILDCARD:
@@ -868,16 +1069,10 @@ struct tevent_req *groups_get_send(TALLOC_CTX *memctx,
         goto done;
     }
 
-    member_filter[0] = (const char *)ctx->opts->group_map[SDAP_AT_GROUP_MEMBER].name;
-    member_filter[1] = NULL;
-
-    ret = build_attrs_from_map(state, ctx->opts->group_map, SDAP_OPTS_GROUP,
-                               (state->domain->ignore_group_members
-                                    || state->no_members) ?
-                                   (const char **)member_filter : NULL,
-                               &state->attrs, NULL);
-
-    if (ret != EOK) goto done;
+    ret = groups_get_set_attrs(state);
+    if (ret != EOK) {
+        goto done;
+    }
 
     ret = groups_get_retry(req);
     if (ret != EOK) {
@@ -937,23 +1132,18 @@ static void groups_get_search(struct tevent_req *req)
     struct groups_get_state *state = tevent_req_data(req,
                                                      struct groups_get_state);
     struct tevent_req *subreq;
-    enum sdap_entry_lookup_type lookup_type;
 
-    if (state->filter_type == BE_FILTER_WILDCARD) {
-        lookup_type = SDAP_LOOKUP_WILDCARD;
-    } else {
-        lookup_type = SDAP_LOOKUP_SINGLE;
-    }
-
-    subreq = sdap_get_groups_send(state, state->ev,
+    subreq = sdap_get_groups_send_ex(state, state->ev,
                                   state->sdom,
                                   state->ctx->opts,
                                   sdap_id_op_handle(state->op),
                                   state->attrs, state->filter,
                                   dp_opt_get_int(state->ctx->opts->basic,
                                                  SDAP_SEARCH_TIMEOUT),
-                                  lookup_type,
-                                  state->no_members);
+                                  state->lookup_type,
+                                  state->no_members,
+                                  state->requested_sids,
+                                  state->num_requested_sids);
     if (!subreq) {
         tevent_req_error(req, ENOMEM);
         return;
@@ -969,8 +1159,11 @@ static void groups_get_done(struct tevent_req *subreq)
                                                      struct groups_get_state);
     int dp_error = DP_ERR_FATAL;
     int ret;
+    bool batch_fallback = false;
+    size_t batch_fallback_start = 0;
 
-    ret = sdap_get_groups_recv(subreq, NULL, NULL);
+    ret = sdap_get_groups_recv_ex(subreq, NULL, NULL, &batch_fallback,
+                                  &batch_fallback_start);
     talloc_zfree(subreq);
     ret = sdap_id_op_done(state->op, ret, &dp_error);
 
@@ -984,6 +1177,11 @@ static void groups_get_done(struct tevent_req *subreq)
 
         return;
     }
+    state->batch_fallback = batch_fallback
+                            && dp_error != DP_ERR_OFFLINE
+                            && ret != EAGAIN && ret != ERR_OFFLINE
+                            && ret != ENOMEM && ret != ECANCELED;
+    state->batch_fallback_start = batch_fallback_start;
     state->sdap_ret = ret;
 
     if (ret && ret != ENOENT) {
@@ -993,6 +1191,7 @@ static void groups_get_done(struct tevent_req *subreq)
     }
 
     if (ret == ENOENT
+            && state->allow_mpg_user_fallback
             && sss_domain_is_mpg(state->domain) == true
             && !state->conn->no_mpg_user_fallback) {
         /* The requested filter did not find a group. Before giving up, we must
@@ -1123,7 +1322,9 @@ errno_t groups_get_handle_no_group(TALLOC_CTX *mem_ctx,
     return ret;
 }
 
-int groups_get_recv(struct tevent_req *req, int *dp_error_out, int *sdap_ret)
+int groups_get_recv_ex(struct tevent_req *req, int *dp_error_out,
+                       int *sdap_ret, bool *batch_fallback,
+                       size_t *batch_fallback_start)
 {
     struct groups_get_state *state = tevent_req_data(req,
                                                      struct groups_get_state);
@@ -1136,9 +1337,22 @@ int groups_get_recv(struct tevent_req *req, int *dp_error_out, int *sdap_ret)
         *sdap_ret = state->sdap_ret;
     }
 
+    if (batch_fallback != NULL) {
+        *batch_fallback = state->batch_fallback;
+    }
+
+    if (batch_fallback_start != NULL) {
+        *batch_fallback_start = state->batch_fallback_start;
+    }
+
     TEVENT_REQ_RETURN_ON_ERROR(req);
 
     return EOK;
+}
+
+int groups_get_recv(struct tevent_req *req, int *dp_error_out, int *sdap_ret)
+{
+    return groups_get_recv_ex(req, dp_error_out, sdap_ret, NULL, NULL);
 }
 
 

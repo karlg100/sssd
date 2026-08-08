@@ -64,6 +64,7 @@ enum sdap_entry_lookup_type {
     SDAP_LOOKUP_SINGLE,         /* Direct single-user/group lookup */
     SDAP_LOOKUP_WILDCARD,       /* Multiple entries with a limit */
     SDAP_LOOKUP_ENUMERATE,      /* Fetch all entries from the server */
+    SDAP_LOOKUP_BATCH,          /* Multiple exact entries */
 };
 
 struct tevent_req *sdap_search_user_send(TALLOC_CTX *memctx,
@@ -106,8 +107,33 @@ struct tevent_req *sdap_get_groups_send(TALLOC_CTX *memctx,
                                        int timeout,
                                        enum sdap_entry_lookup_type lookup_type,
                                        bool no_members);
+struct tevent_req *sdap_get_groups_send_ex(TALLOC_CTX *memctx,
+                                       struct tevent_context *ev,
+                                       struct sdap_domain *sdom,
+                                       struct sdap_options *opts,
+                                       struct sdap_handle *sh,
+                                       const char **attrs,
+                                       const char *filter,
+                                       int timeout,
+                                       enum sdap_entry_lookup_type lookup_type,
+                                       bool no_members,
+                                       const char * const *requested_sids,
+                                       size_t num_requested_sids);
 int sdap_get_groups_recv(struct tevent_req *req,
                          TALLOC_CTX *mem_ctx, char **timestamp);
+int sdap_get_groups_recv_ex(struct tevent_req *req,
+                         TALLOC_CTX *mem_ctx, char **timestamp,
+                         bool *batch_fallback,
+                         size_t *batch_fallback_start);
+
+errno_t sdap_get_groups_batch_order(
+                        TALLOC_CTX *mem_ctx,
+                        struct sdap_options *opts,
+                        const char * const *requested_sids,
+                        size_t num_requested_sids,
+                        struct sysdb_attrs **groups,
+                        size_t num_groups,
+                        struct sysdb_attrs ***_ordered_groups);
 
 struct tevent_req *sdap_get_netgroups_send(TALLOC_CTX *memctx,
                                            struct tevent_context *ev,
@@ -265,6 +291,11 @@ int sdap_get_and_parse_generic_recv(struct tevent_req *req,
                                     TALLOC_CTX *mem_ctx,
                                     size_t *reply_count,
                                     struct sysdb_attrs ***reply);
+int sdap_get_and_parse_generic_recv_ex(struct tevent_req *req,
+                                       TALLOC_CTX *mem_ctx,
+                                       size_t *reply_count,
+                                       struct sysdb_attrs ***reply,
+                                       bool *incomplete);
 
 struct tevent_req *sdap_get_generic_send(TALLOC_CTX *memctx,
                                          struct tevent_context *ev,

@@ -252,15 +252,118 @@ struct sdap_ad_resolve_sids_state {
     struct sdap_id_ctx *id_ctx;
     struct sdap_id_conn_ctx *conn;
     struct sdap_options *opts;
-    struct sss_domain_info *domain;
-    char **sids;
-
-    const char *current_sid;
-    int index;
+    struct sdap_ad_sid_domain_batch *domain_batches;
+    struct sdap_ad_sid_domain_batch *current_domain;
+    size_t fallback_sid;
 };
 
 static errno_t sdap_ad_resolve_sids_step(struct tevent_req *req);
 static void sdap_ad_resolve_sids_done(struct tevent_req *subreq);
+static errno_t sdap_ad_resolve_sids_fallback_step(struct tevent_req *req);
+static void sdap_ad_resolve_sids_fallback_done(struct tevent_req *subreq);
+
+static errno_t
+sdap_ad_sid_domain_batch_add(struct sdap_ad_sid_domain_batch *domain_batch,
+                             const char *sid)
+{
+    char **sids;
+    size_t new_capacity;
+
+    if (domain_batch->num_sids == domain_batch->sids_capacity) {
+        new_capacity = domain_batch->sids_capacity == 0
+                            ? 16 : domain_batch->sids_capacity * 2;
+        if (new_capacity <= domain_batch->sids_capacity) {
+            return ENOMEM;
+        }
+
+        sids = talloc_realloc(domain_batch, domain_batch->sids, char *,
+                              new_capacity + 1);
+        if (sids == NULL) {
+            return ENOMEM;
+        }
+
+        domain_batch->sids = sids;
+        domain_batch->sids_capacity = new_capacity;
+    }
+
+    domain_batch->sids[domain_batch->num_sids] = talloc_strdup(domain_batch,
+                                                               sid);
+    if (domain_batch->sids[domain_batch->num_sids] == NULL) {
+        return ENOMEM;
+    }
+
+    domain_batch->num_sids++;
+    domain_batch->sids[domain_batch->num_sids] = NULL;
+
+    return EOK;
+}
+
+errno_t sdap_ad_resolve_sids_build_batches(
+                        TALLOC_CTX *mem_ctx,
+                        struct sss_domain_info *domain,
+                        char **sids,
+                        struct sdap_ad_sid_domain_batch **_domain_batches)
+{
+    struct sdap_ad_sid_domain_batch *domain_batches = NULL;
+    struct sdap_ad_sid_domain_batch *domain_batch;
+    struct sdap_ad_sid_domain_batch *last = NULL;
+    struct sss_domain_info *root_domain;
+    struct sss_domain_info *sid_domain;
+    size_t i;
+    errno_t ret;
+
+    if (_domain_batches == NULL || domain == NULL) {
+        return EINVAL;
+    }
+    *_domain_batches = NULL;
+
+    root_domain = get_domains_head(domain);
+    if (sids == NULL) {
+        return EOK;
+    }
+
+    for (i = 0; sids[i] != NULL; i++) {
+        sid_domain = sss_get_domain_by_sid_ldap_fallback(root_domain, sids[i]);
+        if (sid_domain == NULL) {
+            DEBUG(SSSDBG_MINOR_FAILURE,
+                  "SID %s does not belong to any known domain\n", sids[i]);
+            continue;
+        }
+
+        if (last == NULL || last->domain != sid_domain
+                || last->num_sids == SDAP_GROUP_SIDS_PER_BATCH) {
+            domain_batch = talloc_zero(domain_batches != NULL
+                                            ? domain_batches : mem_ctx,
+                                        struct sdap_ad_sid_domain_batch);
+            if (domain_batch == NULL) {
+                ret = ENOMEM;
+                goto done;
+            }
+
+            domain_batch->domain = sid_domain;
+            if (last == NULL) {
+                domain_batches = domain_batch;
+            } else {
+                last->next = domain_batch;
+            }
+            last = domain_batch;
+        } else {
+            domain_batch = last;
+        }
+
+        ret = sdap_ad_sid_domain_batch_add(domain_batch, sids[i]);
+        if (ret != EOK) {
+            goto done;
+        }
+    }
+
+    *_domain_batches = domain_batches;
+    return EOK;
+
+done:
+    talloc_free(domain_batches);
+    return ret;
+}
 
 struct tevent_req *
 sdap_ad_resolve_sids_send(TALLOC_CTX *mem_ctx,
@@ -286,14 +389,14 @@ sdap_ad_resolve_sids_send(TALLOC_CTX *mem_ctx,
     state->id_ctx = id_ctx;
     state->conn = conn;
     state->opts = opts;
-    state->domain = get_domains_head(domain);
-    state->sids = sids;
-    state->index = 0;
 
-    if (state->sids == NULL || state->sids[0] == NULL) {
-        ret = EOK;
+    ret = sdap_ad_resolve_sids_build_batches(
+                                        state, domain, sids,
+                                        &state->domain_batches);
+    if (ret != EOK) {
         goto immediately;
     }
+    state->current_domain = state->domain_batches;
 
     ret = sdap_ad_resolve_sids_step(req);
     if (ret != EAGAIN) {
@@ -318,35 +421,27 @@ static errno_t sdap_ad_resolve_sids_step(struct tevent_req *req)
     struct sdap_ad_resolve_sids_state *state = NULL;
     struct tevent_req *subreq = NULL;
     struct sdap_domain *sdap_domain = NULL;
-    struct sss_domain_info *domain = NULL;
 
     state = tevent_req_data(req, struct sdap_ad_resolve_sids_state);
 
-    do {
-        state->current_sid = state->sids[state->index];
-        if (state->current_sid == NULL) {
-            return EOK;
-        }
-        state->index++;
+    if (state->current_domain == NULL) {
+        return EOK;
+    }
 
-        domain = sss_get_domain_by_sid_ldap_fallback(state->domain,
-                                                     state->current_sid);
-
-        if (domain == NULL) {
-            DEBUG(SSSDBG_MINOR_FAILURE, "SID %s does not belong to any known "
-                                         "domain\n", state->current_sid);
-        }
-    } while (domain == NULL);
-
-    sdap_domain = sdap_domain_get(state->opts, domain);
+    sdap_domain = sdap_domain_get(state->opts, state->current_domain->domain);
     if (sdap_domain == NULL) {
         DEBUG(SSSDBG_CRIT_FAILURE, "SDAP domain does not exist?\n");
         return ERR_INTERNAL;
     }
 
-    subreq = groups_get_send(state, state->ev, state->id_ctx, sdap_domain,
-                             state->conn, state->current_sid,
-                             BE_FILTER_SECID, false, true, false);
+    DEBUG(SSSDBG_TRACE_FUNC, "Resolving %zu SIDs for domain %s\n",
+          state->current_domain->num_sids, state->current_domain->domain->name);
+
+    subreq = groups_get_by_sids_send(state, state->ev, state->id_ctx,
+                                     sdap_domain, state->conn,
+                                     (const char * const *)
+                                         state->current_domain->sids,
+                                     state->current_domain->num_sids);
     if (subreq == NULL) {
         return ENOMEM;
     }
@@ -362,31 +457,132 @@ static void sdap_ad_resolve_sids_done(struct tevent_req *subreq)
     struct tevent_req *req = NULL;
     int dp_error;
     int sdap_error;
+    bool batch_fallback = false;
+    size_t batch_fallback_start = 0;
     errno_t ret;
 
     req = tevent_req_callback_data(subreq, struct tevent_req);
     state = tevent_req_data(req, struct sdap_ad_resolve_sids_state);
 
+    ret = groups_get_recv_ex(subreq, &dp_error, &sdap_error,
+                             &batch_fallback, &batch_fallback_start);
+    talloc_zfree(subreq);
+
+    if (batch_fallback) {
+        if (batch_fallback_start >= state->current_domain->num_sids) {
+            ret = ERR_INTERNAL;
+            goto done;
+        }
+        DEBUG(SSSDBG_TRACE_FUNC,
+              "SID batch for domain %s cannot preserve single-lookup "
+              "semantics; replaying %zu SIDs.\n",
+              state->current_domain->domain->name,
+              state->current_domain->num_sids - batch_fallback_start);
+        state->fallback_sid = batch_fallback_start;
+        ret = sdap_ad_resolve_sids_fallback_step(req);
+        if (ret == EAGAIN) {
+            return;
+        }
+        goto done;
+    }
+
+    if (ret == EOK && sdap_error == ENOENT && dp_error == DP_ERR_OK) {
+        /* Groups may be built-in or outside of a custom search base. */
+        DEBUG(SSSDBG_MINOR_FAILURE,
+              "Unable to resolve SID batch for domain %s - "
+              "will try next batch.\n",
+              state->current_domain->domain->name);
+    } else if (ret != EOK || sdap_error != EOK || dp_error != DP_ERR_OK) {
+        DEBUG(SSSDBG_CRIT_FAILURE,
+              "Unable to resolve SID batch for domain %s [dp_error: %d, "
+              "sdap_error: %d, ret: %d]: %s\n",
+              state->current_domain->domain->name, dp_error, sdap_error,
+              ret, strerror(ret));
+        goto done;
+    }
+
+    state->current_domain = state->current_domain->next;
+    ret = sdap_ad_resolve_sids_step(req);
+    if (ret == EAGAIN) {
+        /* continue with next batch */
+        return;
+    }
+
+done:
+    if (ret != EOK) {
+        tevent_req_error(req, ret);
+        return;
+    }
+
+    tevent_req_done(req);
+}
+
+static errno_t sdap_ad_resolve_sids_fallback_step(struct tevent_req *req)
+{
+    struct sdap_ad_resolve_sids_state *state;
+    struct sdap_domain *sdap_domain;
+    struct tevent_req *subreq;
+
+    state = tevent_req_data(req, struct sdap_ad_resolve_sids_state);
+
+    if (state->fallback_sid == state->current_domain->num_sids) {
+        state->current_domain = state->current_domain->next;
+        state->fallback_sid = 0;
+        return sdap_ad_resolve_sids_step(req);
+    }
+
+    sdap_domain = sdap_domain_get(state->opts,
+                                  state->current_domain->domain);
+    if (sdap_domain == NULL) {
+        DEBUG(SSSDBG_CRIT_FAILURE, "SDAP domain does not exist?\n");
+        return ERR_INTERNAL;
+    }
+
+    subreq = groups_get_send(
+                            state, state->ev, state->id_ctx, sdap_domain,
+                            state->conn,
+                            state->current_domain->sids[state->fallback_sid],
+                            BE_FILTER_SECID, false, true, false);
+    if (subreq == NULL) {
+        return ENOMEM;
+    }
+
+    tevent_req_set_callback(subreq, sdap_ad_resolve_sids_fallback_done, req);
+    return EAGAIN;
+}
+
+static void sdap_ad_resolve_sids_fallback_done(struct tevent_req *subreq)
+{
+    struct tevent_req *req;
+    struct sdap_ad_resolve_sids_state *state;
+    const char *sid;
+    int dp_error;
+    int sdap_error;
+    errno_t ret;
+
+    req = tevent_req_callback_data(subreq, struct tevent_req);
+    state = tevent_req_data(req, struct sdap_ad_resolve_sids_state);
+    sid = state->current_domain->sids[state->fallback_sid];
+
     ret = groups_get_recv(subreq, &dp_error, &sdap_error);
     talloc_zfree(subreq);
 
     if (ret == EOK && sdap_error == ENOENT && dp_error == DP_ERR_OK) {
-        /* Group was not found, we will ignore the error and continue with
-         * next group. This may happen for example if the group is built-in,
-         * but a custom search base is provided. */
+        /* Preserve the original resolver's handling for built-in groups and
+         * groups excluded by a custom search base. */
         DEBUG(SSSDBG_MINOR_FAILURE,
-              "Unable to resolve SID %s - will try next sid.\n",
-              state->current_sid);
+              "Unable to resolve SID %s - will try next sid.\n", sid);
     } else if (ret != EOK || sdap_error != EOK || dp_error != DP_ERR_OK) {
-        DEBUG(SSSDBG_CRIT_FAILURE, "Unable to resolve SID %s [dp_error: %d, "
-              "sdap_error: %d, ret: %d]: %s\n", state->current_sid, dp_error,
-              sdap_error, ret, strerror(ret));
+        DEBUG(SSSDBG_CRIT_FAILURE,
+              "Unable to resolve SID %s [dp_error: %d, sdap_error: %d, "
+              "ret: %d]: %s\n", sid, dp_error, sdap_error, ret,
+              strerror(ret));
         goto done;
     }
 
-    ret = sdap_ad_resolve_sids_step(req);
+    state->fallback_sid++;
+    ret = sdap_ad_resolve_sids_fallback_step(req);
     if (ret == EAGAIN) {
-        /* continue with next SID */
         return;
     }
 

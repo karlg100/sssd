@@ -292,6 +292,22 @@ errno_t ldap_id_setup_cleanup(struct sdap_id_ctx *id_ctx,
 errno_t ldap_id_cleanup(struct sdap_id_ctx *id_ctx,
                         struct sdap_domain *sdom);
 
+#define SDAP_GROUP_SIDS_PER_BATCH 50
+
+errno_t groups_get_by_sids_build_filter(TALLOC_CTX *mem_ctx,
+                                        struct sdap_attr_map *group_map,
+                                        const char * const *sids,
+                                        size_t num_sids,
+                                        char **_filter);
+
+struct tevent_req *groups_get_by_sids_send(TALLOC_CTX *memctx,
+                                           struct tevent_context *ev,
+                                           struct sdap_id_ctx *ctx,
+                                           struct sdap_domain *sdom,
+                                           struct sdap_id_conn_ctx *conn,
+                                           const char * const *sids,
+                                           size_t num_sids);
+
 struct tevent_req *groups_get_send(TALLOC_CTX *memctx,
                                    struct tevent_context *ev,
                                    struct sdap_id_ctx *ctx,
@@ -303,6 +319,9 @@ struct tevent_req *groups_get_send(TALLOC_CTX *memctx,
                                    bool no_members,
                                    bool set_non_posix);
 int groups_get_recv(struct tevent_req *req, int *dp_error_out, int *sdap_ret);
+int groups_get_recv_ex(struct tevent_req *req, int *dp_error_out,
+                       int *sdap_ret, bool *batch_fallback,
+                       size_t *batch_fallback_start);
 
 struct tevent_req *groups_by_user_send(TALLOC_CTX *memctx,
                                        struct tevent_context *ev,

@@ -46,6 +46,21 @@ sdap_ad_tokengroups_update_members(const char *username,
                                    struct sysdb_ctx *sysdb,
                                    struct sss_domain_info *domain,
                                    char **ldap_groups);
+
+struct sdap_ad_sid_domain_batch {
+    struct sss_domain_info *domain;
+    char **sids;
+    size_t num_sids;
+    size_t sids_capacity;
+    struct sdap_ad_sid_domain_batch *next;
+};
+
+errno_t sdap_ad_resolve_sids_build_batches(
+                        TALLOC_CTX *mem_ctx,
+                        struct sss_domain_info *domain,
+                        char **sids,
+                        struct sdap_ad_sid_domain_batch **_domain_batches);
+
 struct tevent_req *
 sdap_ad_resolve_sids_send(TALLOC_CTX *mem_ctx,
                           struct tevent_context *ev,

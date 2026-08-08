@@ -1525,6 +1525,7 @@ struct sdap_get_generic_ext_state {
     void *cb_data;
 
     unsigned int flags;
+    bool incomplete;
 };
 
 static errno_t sdap_get_generic_ext_step(struct tevent_req *req);
@@ -1869,6 +1870,7 @@ static void sdap_get_generic_op_finished(struct sdap_op *op,
         if (result == LDAP_SIZELIMIT_EXCEEDED
                 || result == LDAP_ADMINLIMIT_EXCEEDED) {
             /* Try to return what we've got */
+            state->incomplete = true;
 
             if ( ! (state->flags & SDAP_SRCH_FLG_SIZELIMIT_SILENT)) {
                 DEBUG(SSSDBG_MINOR_FAILURE,
@@ -1972,13 +1974,18 @@ static int
 sdap_get_generic_ext_recv(struct tevent_req *req,
                           TALLOC_CTX *mem_ctx,
                           size_t *ref_count,
-                          char ***refs)
+                          char ***refs,
+                          bool *incomplete)
 {
     struct sdap_get_generic_ext_state *state =
             tevent_req_data(req, struct sdap_get_generic_ext_state);
 
     PROBE(SDAP_GET_GENERIC_EXT_RECV, state->search_base,
           state->scope, state->filter);
+
+    if (incomplete != NULL) {
+        *incomplete = state->incomplete;
+    }
 
     TEVENT_REQ_RETURN_ON_ERROR(req);
 
@@ -1995,7 +2002,8 @@ sdap_get_generic_ext_recv(struct tevent_req *req,
 
 /* This search handler can be used by most calls */
 static void generic_ext_search_handler(struct tevent_req *subreq,
-                                       struct sdap_options *opts)
+                                       struct sdap_options *opts,
+                                       bool *incomplete)
 {
     struct tevent_req *req = tevent_req_callback_data(subreq,
                                                       struct tevent_req);
@@ -2003,7 +2011,8 @@ static void generic_ext_search_handler(struct tevent_req *subreq,
     size_t ref_count, i;
     char **refs;
 
-    ret = sdap_get_generic_ext_recv(subreq, req, &ref_count, &refs);
+    ret = sdap_get_generic_ext_recv(subreq, req, &ref_count, &refs,
+                                    incomplete);
     talloc_zfree(subreq);
 
     if (ret != EOK) {
@@ -2249,7 +2258,7 @@ static void sdap_get_and_multi_parse_generic_done(struct tevent_req *subreq)
     struct sdap_get_and_multi_parse_generic_state *state = tevent_req_data(req,
                                  struct sdap_get_and_multi_parse_generic_state);
 
-    return generic_ext_search_handler(subreq, state->opts);
+    return generic_ext_search_handler(subreq, state->opts, NULL);
 }
 
 int sdap_get_and_multi_parse_generic_recv(struct tevent_req *req,
@@ -2277,6 +2286,7 @@ struct sdap_get_and_parse_generic_state {
 
     struct sdap_reply sreply;
     struct sdap_options *opts;
+    bool incomplete;
 };
 
 static void sdap_get_and_parse_generic_done(struct tevent_req *subreq);
@@ -2375,13 +2385,15 @@ static void sdap_get_and_parse_generic_done(struct tevent_req *subreq)
     struct sdap_get_and_parse_generic_state *state =
                 tevent_req_data(req, struct sdap_get_and_parse_generic_state);
 
-    return generic_ext_search_handler(subreq, state->opts);
+    return generic_ext_search_handler(subreq, state->opts,
+                                      &state->incomplete);
 }
 
-int sdap_get_and_parse_generic_recv(struct tevent_req *req,
-                                    TALLOC_CTX *mem_ctx,
-                                    size_t *reply_count,
-                                    struct sysdb_attrs ***reply)
+int sdap_get_and_parse_generic_recv_ex(struct tevent_req *req,
+                                       TALLOC_CTX *mem_ctx,
+                                       size_t *reply_count,
+                                       struct sysdb_attrs ***reply,
+                                       bool *incomplete)
 {
     struct sdap_get_and_parse_generic_state *state = tevent_req_data(req,
                                      struct sdap_get_and_parse_generic_state);
@@ -2390,8 +2402,20 @@ int sdap_get_and_parse_generic_recv(struct tevent_req *req,
 
     *reply_count = state->sreply.reply_count;
     *reply = talloc_steal(mem_ctx, state->sreply.reply);
+    if (incomplete != NULL) {
+        *incomplete = state->incomplete;
+    }
 
     return EOK;
+}
+
+int sdap_get_and_parse_generic_recv(struct tevent_req *req,
+                                    TALLOC_CTX *mem_ctx,
+                                    size_t *reply_count,
+                                    struct sysdb_attrs ***reply)
+{
+    return sdap_get_and_parse_generic_recv_ex(req, mem_ctx, reply_count,
+                                               reply, NULL);
 }
 
 
@@ -2685,7 +2709,7 @@ static void sdap_x_deref_search_done(struct tevent_req *subreq)
     struct sdap_x_deref_search_state *state =
                 tevent_req_data(req, struct sdap_x_deref_search_state);
 
-    return generic_ext_search_handler(subreq, state->opts);
+    return generic_ext_search_handler(subreq, state->opts, NULL);
 }
 
 static int sdap_x_deref_search_ctrls_destructor(void *ptr)
@@ -2867,7 +2891,7 @@ static void sdap_sd_search_done(struct tevent_req *subreq)
 
     ret = sdap_get_generic_ext_recv(subreq, state,
                                     &state->ref_count,
-                                    &state->refs);
+                                    &state->refs, NULL);
     talloc_zfree(subreq);
 
     if (ret != EOK) {
@@ -3155,7 +3179,7 @@ static void sdap_asq_search_done(struct tevent_req *subreq)
     struct sdap_asq_search_state *state =
                 tevent_req_data(req, struct sdap_asq_search_state);
 
-    return generic_ext_search_handler(subreq, state->opts);
+    return generic_ext_search_handler(subreq, state->opts, NULL);
 }
 
 static int sdap_asq_search_ctrls_destructor(void *ptr)
