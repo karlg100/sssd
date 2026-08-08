@@ -1947,7 +1947,7 @@ static void sdap_get_generic_op_finished(struct sdap_op *op,
 
             ret = sdap_get_generic_ext_step(req);
             if (ret != EOK) {
-                tevent_req_error(req, ENOMEM);
+                tevent_req_error(req, ret);
                 return;
             }
 
