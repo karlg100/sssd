@@ -901,6 +901,226 @@ sdap_ad_tokengroups_initgr_posix_sids_connect_done(struct tevent_req *subreq)
     return;
 }
 
+#define SDAP_AD_SYSDB_SIDS_PER_BATCH 256
+
+struct sdap_ad_sysdb_sid_batch {
+    struct sdap_ad_sysdb_sid_batch *next;
+    struct sss_domain_info *domain;
+    const char **sids;
+    size_t num_sids;
+    size_t sids_capacity;
+};
+
+static struct sdap_ad_sysdb_sid_batch *
+sdap_ad_find_sysdb_sid_batch(struct sdap_ad_sysdb_sid_batch *batches,
+                             struct sss_domain_info *domain)
+{
+    struct sdap_ad_sysdb_sid_batch *batch;
+
+    for (batch = batches; batch != NULL; batch = batch->next) {
+        if (batch->domain == domain) {
+            return batch;
+        }
+    }
+
+    return NULL;
+}
+
+static errno_t
+sdap_ad_add_sysdb_sid(struct sdap_ad_sysdb_sid_batch *batch,
+                      const char *sid)
+{
+    const char **sids;
+    size_t new_capacity;
+
+    if (batch->num_sids == batch->sids_capacity) {
+        new_capacity = batch->sids_capacity == 0
+                            ? 16 : batch->sids_capacity * 2;
+        if (new_capacity <= batch->sids_capacity) {
+            return ENOMEM;
+        }
+
+        sids = talloc_realloc(batch, batch->sids, const char *,
+                              new_capacity);
+        if (sids == NULL) {
+            return ENOMEM;
+        }
+
+        batch->sids = sids;
+        batch->sids_capacity = new_capacity;
+    }
+
+    batch->sids[batch->num_sids] = sid;
+    batch->num_sids++;
+
+    return EOK;
+}
+
+static errno_t
+sdap_ad_build_sysdb_sid_filter(TALLOC_CTX *mem_ctx,
+                               const char * const *sids,
+                               size_t num_sids,
+                               char **_filter)
+{
+    TALLOC_CTX *tmp_ctx;
+    char *clean_sid = NULL;
+    char *filter = NULL;
+    size_t i;
+    errno_t ret;
+
+    if (_filter == NULL) {
+        return EINVAL;
+    }
+    *_filter = NULL;
+
+    if (sids == NULL || num_sids == 0
+            || num_sids > SDAP_AD_SYSDB_SIDS_PER_BATCH) {
+        return EINVAL;
+    }
+
+    tmp_ctx = talloc_new(NULL);
+    if (tmp_ctx == NULL) {
+        return ENOMEM;
+    }
+
+    filter = talloc_strdup(tmp_ctx, "(|");
+    if (filter == NULL) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    for (i = 0; i < num_sids; i++) {
+        if (sids[i] == NULL) {
+            ret = EINVAL;
+            goto done;
+        }
+
+        ret = sss_filter_sanitize(tmp_ctx, sids[i], &clean_sid);
+        if (ret != EOK) {
+            goto done;
+        }
+
+        filter = talloc_asprintf_append_buffer(filter,
+                                               "("SYSDB_SID_STR"=%s)",
+                                               clean_sid);
+        talloc_zfree(clean_sid);
+        if (filter == NULL) {
+            ret = ENOMEM;
+            goto done;
+        }
+    }
+
+    filter = talloc_asprintf_append_buffer(filter, ")");
+    if (filter == NULL) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    *_filter = talloc_steal(mem_ctx, filter);
+    ret = EOK;
+
+done:
+    talloc_free(tmp_ctx);
+    return ret;
+}
+
+static errno_t
+sdap_ad_cache_group_sids(TALLOC_CTX *mem_ctx,
+                         struct sdap_ad_sysdb_sid_batch *batch,
+                         hash_table_t *cached_groups)
+{
+    const char *attrs[] = {SYSDB_NAME, SYSDB_SID_STR, NULL};
+    TALLOC_CTX *tmp_ctx;
+    struct ldb_message **msgs = NULL;
+    hash_key_t key;
+    hash_value_t value;
+    const char *name;
+    const char *sid;
+    char *filter = NULL;
+    size_t count = 0;
+    size_t offset;
+    size_t batch_size;
+    size_t i;
+    int hret;
+    errno_t ret;
+
+    tmp_ctx = talloc_new(mem_ctx);
+    if (tmp_ctx == NULL) {
+        return ENOMEM;
+    }
+
+    for (offset = 0; offset < batch->num_sids; offset += batch_size) {
+        batch_size = MIN(batch->num_sids - offset,
+                         SDAP_AD_SYSDB_SIDS_PER_BATCH);
+
+        talloc_zfree(filter);
+        talloc_zfree(msgs);
+        count = 0;
+
+        ret = sdap_ad_build_sysdb_sid_filter(tmp_ctx,
+                                             &batch->sids[offset],
+                                             batch_size, &filter);
+        if (ret != EOK) {
+            goto done;
+        }
+
+        ret = sysdb_search_groups(tmp_ctx, batch->domain, filter, attrs,
+                                  &count, &msgs);
+        if (ret == ENOENT) {
+            continue;
+        } else if (ret != EOK) {
+            DEBUG(SSSDBG_MINOR_FAILURE,
+                  "Could not look up group SIDs in sysdb domain %s: [%s]\n",
+                  batch->domain->name, strerror(ret));
+            goto done;
+        }
+
+        for (i = 0; i < count; i++) {
+            sid = ldb_msg_find_attr_as_string(msgs[i], SYSDB_SID_STR, NULL);
+            if (sid == NULL) {
+                DEBUG(SSSDBG_MINOR_FAILURE,
+                      "Could not retrieve group SID from sysdb\n");
+                ret = EINVAL;
+                goto done;
+            }
+
+            name = ldb_msg_find_attr_as_string(msgs[i], SYSDB_NAME, NULL);
+            if (name == NULL) {
+                DEBUG(SSSDBG_MINOR_FAILURE,
+                      "Could not retrieve group name from sysdb\n");
+                ret = EINVAL;
+                goto done;
+            }
+
+            key.type = HASH_KEY_STRING;
+            key.str = discard_const(sid);
+
+            if (hash_has_key(cached_groups, &key)) {
+                continue;
+            }
+
+            value.type = HASH_VALUE_PTR;
+            value.ptr = talloc_strdup(cached_groups, name);
+            if (value.ptr == NULL) {
+                ret = ENOMEM;
+                goto done;
+            }
+
+            hret = hash_enter(cached_groups, &key, &value);
+            if (hret != HASH_SUCCESS) {
+                ret = EIO;
+                goto done;
+            }
+        }
+    }
+
+    ret = EOK;
+
+done:
+    talloc_free(tmp_ctx);
+    return ret;
+}
+
 errno_t
 sdap_ad_tokengroups_get_posix_members(TALLOC_CTX *mem_ctx,
                                       struct sss_domain_info *user_domain,
@@ -912,9 +1132,14 @@ sdap_ad_tokengroups_get_posix_members(TALLOC_CTX *mem_ctx,
                                       char ***_valid_groups)
 {
     TALLOC_CTX *tmp_ctx = NULL;
+    struct sdap_ad_sysdb_sid_batch *batches = NULL;
+    struct sdap_ad_sysdb_sid_batch *batch;
+    struct sdap_ad_sysdb_sid_batch *last_batch = NULL;
     struct sss_domain_info *domain = NULL;
-    struct ldb_message *msg = NULL;
-    const char *attrs[] = {SYSDB_NAME, NULL};
+    struct sss_domain_info **sid_domains = NULL;
+    hash_table_t *cached_groups = NULL;
+    hash_key_t key;
+    hash_value_t value;
     const char *name = NULL;
     char *sid = NULL;
     char **valid_groups = NULL;
@@ -922,7 +1147,12 @@ sdap_ad_tokengroups_get_posix_members(TALLOC_CTX *mem_ctx,
     char **missing_sids = NULL;
     size_t num_missing_sids;
     size_t i;
+    int hret;
     errno_t ret;
+
+    if (user_domain == NULL || (num_sids != 0 && sids == NULL)) {
+        return EINVAL;
+    }
 
     tmp_ctx = talloc_new(NULL);
     if (tmp_ctx == NULL) {
@@ -945,9 +1175,19 @@ sdap_ad_tokengroups_get_posix_members(TALLOC_CTX *mem_ctx,
         goto done;
     }
 
-    /* For each SID check if it is already present in the cache. If yes, we
-     * will get name of the group and update the membership. Otherwise we need
-     * to remember the SID and download missing groups one by one. */
+    sid_domains = talloc_zero_array(tmp_ctx, struct sss_domain_info *,
+                                    num_sids);
+    if (sid_domains == NULL && num_sids != 0) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    ret = sss_hash_create(tmp_ctx, num_sids, &cached_groups);
+    if (ret != EOK) {
+        goto done;
+    }
+
+    /* Group SIDs by domain for bounded searches. */
     for (i = 0; i < num_sids; i++) {
         sid = sids[i];
         DEBUG(SSSDBG_TRACE_LIBS, "Processing membership SID [%s]\n", sid);
@@ -969,16 +1209,57 @@ sdap_ad_tokengroups_get_posix_members(TALLOC_CTX *mem_ctx,
             continue;
         }
 
-        ret = sysdb_search_group_by_sid_str(tmp_ctx, domain, sid, attrs, &msg);
-        if (ret == EOK) {
-            /* we will update membership of this group */
-            name = ldb_msg_find_attr_as_string(msg, SYSDB_NAME, NULL);
-            if (name == NULL) {
-                DEBUG(SSSDBG_MINOR_FAILURE,
-                      "Could not retrieve group name from sysdb\n");
-                ret = EINVAL;
+        sid_domains[i] = domain;
+
+        batch = sdap_ad_find_sysdb_sid_batch(batches, domain);
+        if (batch == NULL) {
+            batch = talloc_zero(tmp_ctx, struct sdap_ad_sysdb_sid_batch);
+            if (batch == NULL) {
+                ret = ENOMEM;
                 goto done;
             }
+
+            batch->domain = domain;
+            if (last_batch == NULL) {
+                batches = batch;
+            } else {
+                last_batch->next = batch;
+            }
+            last_batch = batch;
+        }
+
+        ret = sdap_ad_add_sysdb_sid(batch, sid);
+        if (ret != EOK) {
+            goto done;
+        }
+    }
+
+    for (batch = batches; batch != NULL; batch = batch->next) {
+        ret = sdap_ad_cache_group_sids(tmp_ctx, batch, cached_groups);
+        if (ret != EOK) {
+            goto done;
+        }
+    }
+
+    /* Preserve input order while separating cached and missing groups. */
+    for (i = 0; i < num_sids; i++) {
+        sid = sids[i];
+        domain = sid_domains[i];
+        if (domain == NULL) {
+            continue;
+        }
+
+        key.type = HASH_KEY_STRING;
+        key.str = sid;
+        hret = hash_lookup(cached_groups, &key, &value);
+
+        if (hret == HASH_SUCCESS) {
+            if (value.type != HASH_VALUE_PTR || value.ptr == NULL) {
+                ret = EIO;
+                goto done;
+            }
+
+            name = (const char *) value.ptr;
 
             valid_groups[num_valid_groups] = sysdb_group_strdn(valid_groups,
                                                                domain->name,
@@ -988,7 +1269,7 @@ sdap_ad_tokengroups_get_posix_members(TALLOC_CTX *mem_ctx,
                 goto done;
             }
             num_valid_groups++;
-        } else if (ret == ENOENT) {
+        } else if (hret == HASH_ERROR_KEY_NOT_FOUND) {
             if (_missing != NULL) {
                 /* we need to download this group */
                 missing_sids[num_missing_sids] = talloc_steal(missing_sids,
@@ -1003,8 +1284,9 @@ sdap_ad_tokengroups_get_posix_members(TALLOC_CTX *mem_ctx,
              * remained missing because they are outside of search base. We
              * will just ignore them and continue with the next group. */
         } else {
-            DEBUG(SSSDBG_MINOR_FAILURE, "Could not look up SID %s in sysdb: "
-                                         "[%s]\n", sid, strerror(ret));
+            DEBUG(SSSDBG_MINOR_FAILURE,
+                  "Could not look up SID %s in sysdb hash\n", sid);
+            ret = EIO;
             goto done;
         }
     }
